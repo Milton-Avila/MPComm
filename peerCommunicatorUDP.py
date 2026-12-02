@@ -1,65 +1,83 @@
-from socket  import *
-from constMP import * #-
+from socket import *
+from constMP import *
 import threading
 import random
 import time
 import pickle
 from requests import get
 
-#handShakes = [] # not used; only if we need to check whose handshake is missing
-
-# Counter to make sure we have received handshakes from all other processes
 handShakeCount = 0
-
+myself = -1
 PEERS = []
 
-# UDP sockets to send and receive data messages:
-# Create send socket
 sendSocket = socket(AF_INET, SOCK_DGRAM)
-#Create and bind receive socket
 recvSocket = socket(AF_INET, SOCK_DGRAM)
-# Allow immediate reuse of the port after closing
 recvSocket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
 recvSocket.bind(('0.0.0.0', PEER_UDP_PORT))
 
-# TCP socket to receive start signal from the comparison server:
 serverSock = socket(AF_INET, SOCK_STREAM)
-# Allow immediate reuse of the port after closing
 serverSock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
 serverSock.bind(('0.0.0.0', PEER_TCP_PORT))
 serverSock.listen(1)
 
+logical_clock = 0
+request_queue = []
+last_seen_clock = {}
+log_list = []
+state_lock = threading.Lock()
 
 def get_public_ip():
   ipAddr = get('https://api.ipify.org').content.decode('utf8')
   print('My public IP address is: {}'.format(ipAddr))
   return ipAddr
 
-# Function to register this peer with the group manager
 def registerWithGroupManager():
   clientSock = socket(AF_INET, SOCK_STREAM)
-  print ('Connecting to group manager: ', (GROUPMNGR_ADDR,GROUPMNGR_TCP_PORT))
-  clientSock.connect((GROUPMNGR_ADDR,GROUPMNGR_TCP_PORT))
+  print('Connecting to group manager: ', (GROUPMNGR_ADDR, GROUPMNGR_TCP_PORT))
+  clientSock.connect((GROUPMNGR_ADDR, GROUPMNGR_TCP_PORT))
   ipAddr = get_public_ip()
-  req = {"op":"register", "ipaddr":ipAddr, "port":PEER_UDP_PORT}
+  req = {"op": "register", "ipaddr": ipAddr, "port": PEER_UDP_PORT}
   msg = pickle.dumps(req)
-  print ('Registering with group manager: ', req)
+  print('Registering with group manager: ', req)
   clientSock.send(msg)
   clientSock.close()
 
 def getListOfPeers():
   clientSock = socket(AF_INET, SOCK_STREAM)
-  print ('Connecting to group manager: ', (GROUPMNGR_ADDR,GROUPMNGR_TCP_PORT))
-  clientSock.connect((GROUPMNGR_ADDR,GROUPMNGR_TCP_PORT))
-  req = {"op":"list"}
+  print('Connecting to group manager: ', (GROUPMNGR_ADDR, GROUPMNGR_TCP_PORT))
+  clientSock.connect((GROUPMNGR_ADDR, GROUPMNGR_TCP_PORT))
+  req = {"op": "list"}
   msg = pickle.dumps(req)
-  print ('Getting list of peers from group manager: ', req)
+  print('Getting list of peers from group manager: ', req)
   clientSock.send(msg)
   msg = clientSock.recv(2048)
-  PEERS = pickle.loads(msg)
-  print ('Got list of peers: ', PEERS)
+  peers_list = pickle.loads(msg)
+  print('Got list of peers: ', peers_list)
   clientSock.close()
-  return PEERS
+  return peers_list
+
+def broadcast_message(msg):
+  msgPack = pickle.dumps(msg)
+  for addrToSend in PEERS:
+    sendSocket.sendto(msgPack, (addrToSend, PEER_UDP_PORT))
+
+def process_queue_delivery():
+  global request_queue
+  global log_list
+  while len(request_queue) > 0:
+    head_clock, head_sender, head_msg_num = request_queue[0]
+    can_deliver = True
+    for peer_id in range(N):
+      peer_clock = last_seen_clock.get(peer_id, 0)
+      if peer_clock < head_clock or (peer_clock == head_clock and peer_id < head_sender):
+        can_deliver = False
+        break
+    if can_deliver:
+      request_queue.pop(0)
+      log_list.append((head_sender, head_msg_num))
+      print('Delivered message ' + str(head_msg_num) + ' from process ' + str(head_sender))
+    else:
+      break
 
 class MsgHandler(threading.Thread):
   def __init__(self, sock):
@@ -67,72 +85,97 @@ class MsgHandler(threading.Thread):
     self.sock = sock
 
   def run(self):
-    print('Handler is ready. Waiting for the handshakes...')
-    
-    #global handShakes
     global handShakeCount
-    
-    logList = []
-    
-    # Wait until handshakes are received from all other processes
-    # (to make sure that all processes are synchronized before they start exchanging messages)
+    global logical_clock
+    global last_seen_clock
+    global request_queue
+    global log_list
+
+    print('Handler is ready. Waiting for the handshakes...')
+
     while handShakeCount < N:
-      msgPack = self.sock.recv(1024)
+      msgPack = self.sock.recv(2048)
       msg = pickle.loads(msgPack)
-      #print ('########## unpickled msgPack: ', msg)
       if msg[0] == 'READY':
-
-        # To do: send reply of handshake and wait for confirmation
-
         handShakeCount = handShakeCount + 1
-        #handShakes[msg[1]] = 1
         print('--- Handshake received: ', msg[1])
 
     print('Secondary Thread: Received all handshakes. Entering the loop to receive messages.')
 
-    stopCount=0 
-    while True:                
-      msgPack = self.sock.recv(1024)   # receive data from client
+    stopCount = 0
+    while True:
+      msgPack = self.sock.recv(2048)
       msg = pickle.loads(msgPack)
-      if msg[0] == -1:   # count the 'stop' messages from the other processes
-        stopCount = stopCount + 1
-        if stopCount == N:
-          break  # stop loop when all other processes have finished
-      else:
-        print('Message ' + str(msg[1]) + ' from process ' + str(msg[0]))
-        logList.append(msg)
-        
-    # Write log file
-    logFile = open('logfile'+str(myself)+'.log', 'w')
-    logFile.writelines(str(logList))
+      msg_type = msg[0]
+
+      if msg_type == 'MSG':
+        _, msg_clock, sender_id, msg_number = msg
+        with state_lock:
+          logical_clock = max(logical_clock, msg_clock) + 1
+          last_seen_clock[sender_id] = max(last_seen_clock.get(sender_id, 0), msg_clock)
+          request_queue.append((msg_clock, sender_id, msg_number))
+          request_queue.sort(key=lambda item: (item[0], item[1]))
+          logical_clock = logical_clock + 1
+          ack_clock = logical_clock
+
+        ack_msg = ('ACK', ack_clock, myself)
+        broadcast_message(ack_msg)
+
+        with state_lock:
+          process_queue_delivery()
+
+      elif msg_type == 'ACK':
+        _, ack_clock, sender_id = msg
+        with state_lock:
+          logical_clock = max(logical_clock, ack_clock) + 1
+          last_seen_clock[sender_id] = max(last_seen_clock.get(sender_id, 0), ack_clock)
+          process_queue_delivery()
+
+      elif msg_type == 'STOP':
+        _, stop_clock, sender_id = msg
+        with state_lock:
+          logical_clock = max(logical_clock, stop_clock) + 1
+          last_seen_clock[sender_id] = max(last_seen_clock.get(sender_id, 0), stop_clock)
+          stopCount = stopCount + 1
+          process_queue_delivery()
+        if stopCount == N and len(request_queue) == 0:
+          break
+
+      elif msg_type == -1:
+        with state_lock:
+          stopCount = stopCount + 1
+          process_queue_delivery()
+        if stopCount == N and len(request_queue) == 0:
+          break
+
+    logFile = open('logfile' + str(myself) + '.log', 'w')
+    with state_lock:
+      logFile.writelines(str(log_list))
     logFile.close()
-    
-    # Send the list of messages to the server (using a TCP socket) for comparison
+
     print('Sending the list of messages to the server for comparison...')
     clientSock = socket(AF_INET, SOCK_STREAM)
     clientSock.connect((SERVER_ADDR, SERVER_PORT))
-    msgPack = pickle.dumps(logList)
+    with state_lock:
+      msgPack = pickle.dumps(log_list)
     clientSock.send(msgPack)
     clientSock.close()
-    
-    # Reset the handshake counter
-    handShakeCount = 0
 
+    handShakeCount = 0
     exit(0)
 
-# Function to wait for start signal from comparison server:
 def waitToStart():
   (conn, addr) = serverSock.accept()
   msgPack = conn.recv(1024)
   msg = pickle.loads(msgPack)
-  myself = msg[0]
-  nMsgs = msg[1]
-  conn.send(pickle.dumps('Peer process '+str(myself)+' started.'))
+  myself_id = msg[0]
+  nMsgs_count = msg[1]
+  conn.send(pickle.dumps('Peer process ' + str(myself_id) + ' started.'))
   conn.close()
-  return (myself,nMsgs)
+  return (myself_id, nMsgs_count)
 
-# From here, code is executed when program starts:
 registerWithGroupManager()
+
 while 1:
   print('Waiting for signal to start...')
   (myself, nMsgs) = waitToStart()
@@ -142,40 +185,45 @@ while 1:
     print('Terminating.')
     exit(0)
 
-  # Create receiving message handler
+  with state_lock:
+    logical_clock = 0
+    request_queue = []
+    last_seen_clock = {}
+    log_list = []
+    handShakeCount = 0
+
   msgHandler = MsgHandler(recvSocket)
   msgHandler.start()
   print('Handler started')
 
   PEERS = getListOfPeers()
-  
-  # Send handshakes
-  # To do: Must continue sending until it gets a reply from each process
-  #        Send confirmation of reply
+
   for addrToSend in PEERS:
     print('Sending handshake to ', addrToSend)
     msg = ('READY', myself)
     msgPack = pickle.dumps(msg)
-    sendSocket.sendto(msgPack, (addrToSend,PEER_UDP_PORT))
-    #data = recvSocket.recvfrom(128) # Handshadke confirmations have not yet been implemented
+    sendSocket.sendto(msgPack, (addrToSend, PEER_UDP_PORT))
 
   print('Main Thread: Sent all handshakes. handShakeCount=', str(handShakeCount))
 
   while (handShakeCount < N):
-    pass  # find a better way to wait for the handshakes
+    pass
 
-  # Send a sequence of data messages to all other processes 
   for msgNumber in range(0, nMsgs):
-    # Wait some random time between successive messages
-    time.sleep(random.randrange(10,100)/1000)
-    msg = (myself, msgNumber)
-    msgPack = pickle.dumps(msg)
-    for addrToSend in PEERS:
-      sendSocket.sendto(msgPack, (addrToSend,PEER_UDP_PORT))
-      print('Sent message ' + str(msgNumber))
+    time.sleep(random.randrange(10, 100) / 1000)
+    with state_lock:
+      logical_clock = logical_clock + 1
+      msg_clock = logical_clock
+      last_seen_clock[myself] = max(last_seen_clock.get(myself, 0), msg_clock)
 
-  # Tell all processes that I have no more messages to send
-  for addrToSend in PEERS:
-    msg = (-1,-1)
-    msgPack = pickle.dumps(msg)
-    sendSocket.sendto(msgPack, (addrToSend,PEER_UDP_PORT))
+    msg = ('MSG', msg_clock, myself, msgNumber)
+    broadcast_message(msg)
+    print('Sent message ' + str(msgNumber))
+
+  with state_lock:
+    logical_clock = logical_clock + 1
+    stop_clock = logical_clock
+    last_seen_clock[myself] = max(last_seen_clock.get(myself, 0), stop_clock)
+
+  stop_msg = ('STOP', stop_clock, myself)
+  broadcast_message(stop_msg)
