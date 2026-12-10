@@ -1,3 +1,4 @@
+import sys
 from socket import *
 from constMP import *
 import threading
@@ -6,6 +7,10 @@ import time
 import pickle
 from requests import get
 
+offset = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+udp_port = PEER_UDP_PORT + offset
+tcp_port = PEER_TCP_PORT + offset
+
 handShakeCount = 0
 myself = -1
 PEERS = []
@@ -13,11 +18,11 @@ PEERS = []
 sendSocket = socket(AF_INET, SOCK_DGRAM)
 recvSocket = socket(AF_INET, SOCK_DGRAM)
 recvSocket.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-recvSocket.bind(('0.0.0.0', PEER_UDP_PORT))
+recvSocket.bind(('0.0.0.0', udp_port))
 
 serverSock = socket(AF_INET, SOCK_STREAM)
 serverSock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
-serverSock.bind(('0.0.0.0', PEER_TCP_PORT))
+serverSock.bind(('0.0.0.0', tcp_port))
 serverSock.listen(1)
 
 logical_clock = 0
@@ -36,7 +41,7 @@ def registerWithGroupManager():
   print('Connecting to group manager: ', (GROUPMNGR_ADDR, GROUPMNGR_TCP_PORT))
   clientSock.connect((GROUPMNGR_ADDR, GROUPMNGR_TCP_PORT))
   ipAddr = get_public_ip()
-  req = {"op": "register", "ipaddr": ipAddr, "port": PEER_UDP_PORT}
+  req = {"op": "register", "ipaddr": ipAddr, "tcp_port": tcp_port, "udp_port": udp_port}
   msg = pickle.dumps(req)
   print('Registering with group manager: ', req)
   clientSock.send(msg)
@@ -58,8 +63,8 @@ def getListOfPeers():
 
 def broadcast_message(msg):
   msgPack = pickle.dumps(msg)
-  for addrToSend in PEERS:
-    sendSocket.sendto(msgPack, (addrToSend, PEER_UDP_PORT))
+  for peer in PEERS:
+    sendSocket.sendto(msgPack, (peer[0], peer[2]))
 
 def process_queue_delivery():
   global request_queue
@@ -198,11 +203,11 @@ while 1:
 
   PEERS = getListOfPeers()
 
-  for addrToSend in PEERS:
-    print('Sending handshake to ', addrToSend)
+  for peer in PEERS:
+    print('Sending handshake to ', (peer[0], peer[2]))
     msg = ('READY', myself)
     msgPack = pickle.dumps(msg)
-    sendSocket.sendto(msgPack, (addrToSend, PEER_UDP_PORT))
+    sendSocket.sendto(msgPack, (peer[0], peer[2]))
 
   print('Main Thread: Sent all handshakes. handShakeCount=', str(handShakeCount))
 
